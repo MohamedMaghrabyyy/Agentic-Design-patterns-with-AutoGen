@@ -517,3 +517,360 @@ Each chat reports its own **total cost**, **prompt tokens**, and **completion to
 - **`summary_method="reflection_with_llm"`** produces an LLM-written summary instead of just the last message.
 - **`is_termination_msg`** gives flexible, content-based stopping, checked by each agent on the messages it receives.
 - **Caching** makes repeated runs with the same input return the same output.
+
+# Reflection and Blog Post Writing
+
+## Overview
+
+This lesson uses the **reflection** design pattern to produce a high-quality blog post. It builds up in three stages:
+
+| Stage | Setup | Quality of Feedback |
+|---|---|---|
+| 1 | A single **writer** agent | None. One-shot output. |
+| 2 | **Writer + critic** (simple reflection) | General feedback from one critic |
+| 3 | **Writer + critic with nested reviewers** | Specialized feedback (SEO, legal, ethics), aggregated by a meta reviewer |
+
+**The task:**
+
+```python
+task = '''
+    Write a concise but engaging blogpost about
+    DeepLearning.AI. Make sure the blogpost is
+    within 100 words.
+'''
+```
+
+---
+
+## 1. Setup
+
+```python
+llm_config = {"model": "gpt-3.5-turbo"}
+```
+
+> [!WARNING]
+> `gpt-3.5-turbo` has been retired, and calling it now returns a `410 model_retired` error. Replace it with a model your API key can access.
+
+---
+
+## 2. Stage 1: A Single Writer Agent
+
+```python
+import autogen
+
+writer = autogen.AssistantAgent(
+    name="Writer",
+    system_message="You are a writer. You write engaging and concise "
+        "blogpost (with title) on given topics. You must polish your "
+        "writing based on the feedback you receive and give a refined "
+        "version. Only return your final work without additional comments.",
+    llm_config=llm_config,
+)
+
+reply = writer.generate_reply(messages=[{"content": task, "role": "user"}])
+print(reply)
+```
+
+- The writer is an LLM-backed `AssistantAgent`.
+- Its system message already prepares it for reflection: *"polish your writing based on the feedback you receive"*.
+- `generate_reply()` gives a **one-shot** blog post. It's decent, but nothing reviews or improves it.
+
+---
+
+## 3. Stage 2: Simple Reflection with a Critic
+
+**Reflection** means having the work reviewed and then improved based on that review. One way to do this is to add a **second agent** whose job is to critique the first agent's work.
+
+### The Critic Agent
+
+```python
+critic = autogen.AssistantAgent(
+    name="Critic",
+    is_termination_msg=lambda x: x.get("content", "").find("TERMINATE") >= 0,
+    llm_config=llm_config,
+    system_message="You are a critic. You review the work of "
+                "the writer and provide constructive "
+                "feedback to help improve the quality of the content.",
+)
+```
+
+### Running the Reflection Loop
+
+```python
+res = critic.initiate_chat(
+    recipient=writer,
+    message=task,
+    max_turns=2,
+    summary_method="last_msg"
+)
+```
+
+**What happens:**
+
+```mermaid
+sequenceDiagram
+    participant C as Critic
+    participant W as Writer
+    C->>W: Task (write the blog post)
+    W->>C: Draft v1
+    C->>W: Feedback
+    W->>C: Refined draft v2
+```
+
+- The **critic** starts the chat by sending the task to the writer.
+- The writer produces a draft, the critic gives feedback, and the writer refines it.
+- `max_turns=2` allows two rounds of this exchange.
+- `summary_method="last_msg"` makes the final refined blog post the chat's summary.
+
+**Limitation:** the feedback is **general**. One critic with one prompt can't reliably check many specialized aspects, like search ranking, legal risk, and ethics, at the same time.
+
+---
+
+## 4. Stage 3: Reflection with Nested Chats
+
+### What Is a Nested Chat?
+
+A **nested chat** is a chat (or a sequence of chats) that is **registered inside an agent** and runs as that agent's **inner monologue**.
+
+- From the **outside**, the agent looks like it's just replying normally.
+- On the **inside**, before replying, it runs a whole hidden conversation with other agents, then uses the outcome as its reply.
+
+> [!NOTE]
+> **Analogy:** You manage a team of agents. Nested chat means one of the agents you manage **has its own team**. When you hand it work, it quietly consults its team and then reports back with one combined answer.
+
+In this lesson, the critic doesn't write feedback itself anymore. It **delegates the review to a panel of specialist reviewers** and returns their combined verdict.
+
+### A. Creating the Specialist Reviewers
+
+```python
+SEO_reviewer = autogen.AssistantAgent(
+    name="SEO Reviewer",
+    llm_config=llm_config,
+    system_message="You are an SEO reviewer, known for "
+        "your ability to optimize content for search engines, "
+        "ensuring that it ranks well and attracts organic traffic. "
+        "Make sure your suggestion is concise (within 3 bullet points), "
+        "concrete and to the point. "
+        "Begin the review by stating your role.",
+)
+
+legal_reviewer = autogen.AssistantAgent(
+    name="Legal Reviewer",
+    llm_config=llm_config,
+    system_message="You are a legal reviewer, known for "
+        "your ability to ensure that content is legally compliant "
+        "and free from any potential legal issues. "
+        "Make sure your suggestion is concise (within 3 bullet points), "
+        "concrete and to the point. "
+        "Begin the review by stating your role.",
+)
+
+ethics_reviewer = autogen.AssistantAgent(
+    name="Ethics Reviewer",
+    llm_config=llm_config,
+    system_message="You are an ethics reviewer, known for "
+        "your ability to ensure that content is ethically sound "
+        "and free from any potential ethical issues. "
+        "Make sure your suggestion is concise (within 3 bullet points), "
+        "concrete and to the point. "
+        "Begin the review by stating your role. ",
+)
+
+meta_reviewer = autogen.AssistantAgent(
+    name="Meta Reviewer",
+    llm_config=llm_config,
+    system_message="You are a meta reviewer, you aggragate and review "
+    "the work of other reviewers and give a final suggestion on the content.",
+)
+```
+
+| Reviewer | Focus |
+|---|---|
+| **SEO** | Search ranking and organic traffic |
+| **Legal** | Legal compliance and potential legal issues |
+| **Ethics** | Ethical soundness |
+| **Meta** | Aggregates all reviews into a final suggestion |
+
+The three specialist prompts share two design choices:
+
+- **"Concise (within 3 bullet points), concrete and to the point"** keeps the feedback actionable.
+- **"Begin the review by stating your role"** makes it clear which reviewer said what when the reviews are aggregated.
+
+The **meta reviewer** mimics a real review process, like a lead editor or an area chair, combining everyone's input into one decision.
+
+### B. Getting the Content to the Reviewers
+
+The reviewers need to see the writer's latest draft. Instead of a fixed string, the kickoff message is a **function** that builds the message at runtime:
+
+```python
+def reflection_message(recipient, messages, sender, config):
+    return f'''Review the following content. 
+            \n\n {recipient.chat_messages_for_summary(sender)[-1]['content']}'''
+```
+
+- `recipient` is the critic (the agent that received the writer's message).
+- `sender` is the writer.
+- `chat_messages_for_summary(sender)[-1]` gets the **latest message from the writer** in the outer chat, which is the current draft.
+
+This is the bridge between the **outer chat** (writer ↔ critic) and the **inner chat** (critic ↔ reviewers).
+
+### C. Defining the Nested Review Chats
+
+The nested chat is itself a **sequential chat** (from Lesson 2):
+
+```python
+review_chats = [
+    {
+        "recipient": SEO_reviewer,
+        "message": reflection_message,
+        "summary_method": "reflection_with_llm",
+        "summary_args": {"summary_prompt":
+            "Return review into as JSON object only:"
+            "{'Reviewer': '', 'Review': ''}. Here Reviewer should be your role",},
+        "max_turns": 1
+    },
+    {
+        "recipient": legal_reviewer,
+        "message": reflection_message,
+        "summary_method": "reflection_with_llm",
+        "summary_args": {"summary_prompt":
+            "Return review into as JSON object only:"
+            "{'Reviewer': '', 'Review': ''}.",},
+        "max_turns": 1
+    },
+    {
+        "recipient": ethics_reviewer,
+        "message": reflection_message,
+        "summary_method": "reflection_with_llm",
+        "summary_args": {"summary_prompt":
+            "Return review into as JSON object only:"
+            "{'reviewer': '', 'review': ''}",},
+        "max_turns": 1
+    },
+    {
+        "recipient": meta_reviewer,
+        "message": "Aggregrate feedback from all reviewers and give final suggestions on the writing.",
+        "max_turns": 1
+    },
+]
+```
+
+| Detail | Why |
+|---|---|
+| **No `sender` key** | The critic is the sender by default, because the chats are registered on it. |
+| **`max_turns: 1`** | Each reviewer gives one review; no back-and-forth needed. |
+| **`reflection_with_llm` + JSON summary prompt** | Each review is condensed into a structured `{Reviewer, Review}` object. |
+| **Summaries carry over** | Like any sequential chat, earlier summaries are passed on as context, so the meta reviewer sees all three JSON reviews. |
+| **Meta reviewer has a plain-string message** | It doesn't need the draft directly, just the carried-over reviews to aggregate. |
+
+### D. Registering the Nested Chat on the Critic
+
+```python
+critic.register_nested_chats(
+    review_chats,
+    trigger=writer,
+)
+```
+
+- `register_nested_chats()` attaches the review chats to the critic as its **inner monologue**.
+- **`trigger=writer`** means that **whenever the critic receives a message from the writer**, it automatically runs the nested chats instead of replying directly.
+- The nested chat's final result (the meta reviewer's aggregated suggestion) becomes the **critic's reply** to the writer.
+
+### E. Running It
+
+```python
+res = critic.initiate_chat(
+    recipient=writer,
+    message=task,
+    max_turns=2,
+    summary_method="last_msg"
+)
+
+print(res.summary)
+```
+
+The outer call is **exactly the same as in Stage 2**. The only difference is the nested chat registered on the critic.
+
+**What happens:**
+
+```mermaid
+sequenceDiagram
+    participant W as Writer
+    participant C as Critic
+    participant S as SEO Reviewer
+    participant L as Legal Reviewer
+    participant E as Ethics Reviewer
+    participant M as Meta Reviewer
+
+    C->>W: Task
+    W->>C: Draft v1
+    Note over C: Message from writer triggers the nested chat
+    C->>S: Review the following content...
+    S-->>C: JSON review (e.g. add keywords: "AI courses", "Andrew Ng")
+    C->>L: Review the following content...
+    L-->>C: JSON review (e.g. check the title for legal issues)
+    C->>E: Review the following content...
+    E-->>C: JSON review (e.g. no ethical concerns)
+    C->>M: Aggregate feedback from all reviewers
+    M-->>C: Final aggregated suggestions
+    C->>W: Aggregated feedback (as the critic's reply)
+    W->>C: Refined draft v2
+```
+
+`res.summary` returns the **final refined blog post**.
+
+---
+
+## 5. Simple Reflection vs. Nested Chat Reflection
+
+| | Simple Reflection | Nested Chat Reflection |
+|---|---|---|
+| **Who gives feedback** | The critic, directly | A panel of specialists, behind the critic |
+| **Feedback quality** | General | Specialized and structured (SEO, legal, ethics) |
+| **Agents involved** | 2 | 6 (writer, critic, 3 reviewers, meta reviewer) |
+| **Critic's role** | Writes the review itself | **Orchestrates** the review and relays the result |
+| **What the writer sees** | Critic's feedback | One aggregated review, also from the critic |
+| **Outer code** | `critic.initiate_chat(writer, ...)` | **Same call**, plus `register_nested_chats` on the critic |
+| **Cost** | Lower: fewer LLM calls | Higher: one call per reviewer plus summaries |
+
+The key insight is in the last two rows: **the writer's side doesn't change at all.** The writer still talks to a single critic. All the extra complexity is **hidden inside the critic**.
+
+---
+
+## 6. The General Idea of Nested Chats
+
+Nested chats let you **package a complex multi-agent workflow behind a single agent**.
+
+**Why use them:**
+
+- **Encapsulation:** Complex internal workflows (multiple reviewers, tools, sub-tasks) are hidden behind one agent's interface. Other agents just send it a message and get a reply.
+- **Modularity:** You can upgrade an agent's "thinking" (for example, simple critic → review panel) **without changing** the rest of the system or the outer conversation.
+- **Specialization:** Instead of one prompt doing everything, each sub-agent focuses on one aspect, which usually gives better and more concrete results.
+- **Hierarchy:** Agents can manage their own agents, which can manage theirs, creating layered team structures.
+- **Automatic activation:** The `trigger` decides *when* the inner monologue runs (for example, only for messages from a specific agent).
+
+**General recipe:**
+
+1. Create the **inner agents** (specialists).
+2. Define the **inner chats** as a list, like a sequential chat.
+3. Use a **message function** to pass the relevant content from the outer chat to the inner chats.
+4. Use **summaries** to condense each inner chat's result.
+5. **Register** the inner chats on the outer agent with `register_nested_chats(..., trigger=...)`.
+6. Run the outer conversation as usual.
+
+**When to use them:** when a single agent's reply would benefit from **multiple perspectives, multiple steps, or tool use**, but you want the rest of the system to treat it as one simple agent.
+
+---
+
+## Key Takeaways
+
+- **Reflection** improves output by having work reviewed and then refined.
+- **Simple reflection** pairs a writer with a critic in a back-and-forth chat. It's easy, but the feedback is general.
+- A **nested chat** is a chat (or sequence of chats) registered as an agent's **inner monologue**, run automatically before it replies.
+- **`register_nested_chats(chats, trigger=agent)`** runs the inner chats whenever the agent receives a message from `trigger`.
+- A **message function** (`reflection_message`) passes the outer chat's latest content into the inner chats.
+- **JSON summary prompts** make each reviewer's output structured and easy to aggregate.
+- A **meta reviewer** combines the specialist reviews into one final suggestion.
+- The **outer conversation stays the same**. Nested chats add depth without changing the interface.
+
+**Next lesson:** combining **tool use** with nested chats in a conversational chess game.
