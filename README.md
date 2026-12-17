@@ -28,7 +28,7 @@
 
 ---
 
-## Lesson 1: Multi-Agent Conversation and Stand-up Comedy
+## Multi-Agent Conversation
 
 ### What Is an Agent in AutoGen?
 
@@ -258,7 +258,7 @@ Joe replies correctly: *"The last joke we talked about was the scarecrow winning
 - **`human_input_mode`** controls human involvement: `NEVER`, `ALWAYS`, or `TERMINATE`.
 - **System messages** define each agent's persona and behavior.
 
-# Lesson 2: Sequential Chats and Customer Onboarding
+# Sequential Chats and Customer Onboarding
 
 ## Overview
 
