@@ -874,3 +874,397 @@ Nested chats let you **package a complex multi-agent workflow behind a single ag
 - The **outer conversation stays the same**. Nested chats add depth without changing the interface.
 
 **Next lesson:** combining **tool use** with nested chats in a conversational chess game.
+
+# Tool Use and Conversational Chess
+
+## Overview
+
+This lesson adds **tool use** to agents and combines it with **nested chats** (from Lesson 3). Two LLM agents play chess against each other, and both can **call tools** to see the legal moves and make moves on a real chessboard.
+
+| Agent | Role | Uses LLM? |
+|---|---|---|
+| **Player White** | Chooses white's moves, **proposes** tool calls | ✅ |
+| **Player Black** | Chooses black's moves, **proposes** tool calls | ✅ |
+| **Board Proxy** | **Executes** the tools, keeps the board in sync, and keeps asking until a move is made | ❌ |
+
+```python
+llm_config = {"model": "gpt-4-turbo"}
+```
+
+The course uses GPT-4 Turbo because it plays chess much better than GPT-3.5.
+
+> [!WARNING]
+> If this model is retired for your key (like `gpt-3.5-turbo` in Lesson 3), switch to a model that supports tool calling and that you can access.
+
+---
+
+## 1. Setting Up the Board
+
+```python
+import chess
+import chess.svg
+from typing_extensions import Annotated
+
+board = chess.Board()
+made_move = False
+```
+
+- `chess` (the `python-chess` library) handles the board, the rules, and legal move generation.
+- `board` holds the **real game state**.
+- `made_move` is a **flag** that tracks whether a move was made. It's used later to decide when the board proxy should stop talking.
+
+---
+
+## 2. Defining the Tools
+
+Tools are **normal Python functions**. The important part is the **type hints with `Annotated`**, which describe each input and output to the LLM.
+
+### Tool 1: `get_legal_moves`
+
+```python
+def get_legal_moves() -> Annotated[str, "A list of legal moves in UCI format"]:
+    return "Possible moves are: " + ",".join(
+        [str(move) for move in board.legal_moves]
+    )
+```
+
+- Returns every legal move as a string, e.g. `"Possible moves are: e2e4,d2d4,g1f3,..."`.
+- **UCI format** writes a move as `from-square + to-square` (e.g. `e2e4` = move the piece on e2 to e4), which is easy for an LLM to read and produce.
+- The `Annotated[str, "..."]` description tells the agent **what the result means**.
+
+### Tool 2: `make_move`
+
+```python
+def make_move(
+    move: Annotated[str, "A move in UCI format."]
+) -> Annotated[str, "Result of the move."]:
+    move = chess.Move.from_uci(move)
+    board.push_uci(str(move))
+
+    global made_move
+    made_move = True
+
+    # Show the board with the move highlighted
+    display(
+        chess.svg.board(
+            board,
+            arrows=[(move.from_square, move.to_square)],
+            fill={move.from_square: "gray"},
+            size=200
+        )
+    )
+
+    # Describe the move in plain words
+    piece = board.piece_at(move.to_square)
+    piece_symbol = piece.unicode_symbol()
+    piece_name = (
+        chess.piece_name(piece.piece_type).capitalize()
+        if piece_symbol.isupper()
+        else chess.piece_name(piece.piece_type)
+    )
+    return f"Moved {piece_name} ({piece_symbol}) from "\
+           f"{chess.SQUARE_NAMES[move.from_square]} to "\
+           f"{chess.SQUARE_NAMES[move.to_square]}."
+```
+
+Step by step:
+
+1. **Parse** the UCI string into a move object.
+2. **Push** it onto the board, which actually plays the move.
+3. **Set `made_move = True`** (`global` is needed to change the variable outside the function).
+4. **Display** the updated board as an SVG.
+5. **Return** a readable result, like `"Moved pawn (♙) from e2 to e4."`, so the agent knows what happened.
+
+> [!NOTE]
+> The **docstring-like descriptions in `Annotated`** become the tool's schema. That's how the LLM knows `move` must be a UCI string and what each tool returns.
+
+---
+
+## 3. Creating the Agents
+
+### The Players
+
+```python
+from autogen import ConversableAgent
+
+player_white = ConversableAgent(
+    name="Player White",
+    system_message="You are a chess player and you play as white. "
+    "First call get_legal_moves(), to get a list of legal moves. "
+    "Then call make_move(move) to make a move.",
+    llm_config=llm_config,
+)
+
+player_black = ConversableAgent(
+    name="Player Black",
+    system_message="You are a chess player and you play as black. "
+    "First call get_legal_moves(), to get a list of legal moves. "
+    "Then call make_move(move) to make a move.",
+    llm_config=llm_config,
+)
+```
+
+The two players are identical apart from their name and color. The system message tells them the **procedure**: check the legal moves first, then move.
+
+> [!IMPORTANT]
+> Mentioning the tools in the system message is **not enough**. The agents still need the actual tool definitions, which come from **registering** the tools (section 4).
+
+### The Board Proxy
+
+```python
+def check_made_move(msg):
+    global made_move
+    if made_move:
+        made_move = False
+        return True
+    else:
+        return False
+
+board_proxy = ConversableAgent(
+    name="Board Proxy",
+    llm_config=False,
+    is_termination_msg=check_made_move,
+    default_auto_reply="Please make a move.",
+    human_input_mode="NEVER",
+)
+```
+
+| Setting | Effect |
+|---|---|
+| `llm_config=False` | No LLM. This agent doesn't think. |
+| `is_termination_msg=check_made_move` | Stops the conversation **once a move has been made** |
+| `default_auto_reply="Please make a move."` | Its only reply when it isn't running a tool |
+| `human_input_mode="NEVER"` | Fully automatic |
+
+`check_made_move` also **resets** the flag to `False`, so the next turn starts clean.
+
+**The board proxy's job:**
+
+- **Executes** the tool calls the players propose.
+- **Keeps pushing** ("Please make a move.") until a move is actually made.
+- Makes sure moves are only made through the tools, so they're **legal** and the board stays in sync.
+
+---
+
+## 4. Registering the Tools
+
+```python
+from autogen import register_function
+
+for caller in [player_white, player_black]:
+    register_function(
+        get_legal_moves,
+        caller=caller,
+        executor=board_proxy,
+        name="get_legal_moves",
+        description="Get legal moves.",
+    )
+
+    register_function(
+        make_move,
+        caller=caller,
+        executor=board_proxy,
+        name="make_move",
+        description="Call this tool to make a move.",
+    )
+```
+
+### Caller vs. Executor
+
+This is the core idea of tool use in AutoGen. **Proposing** a tool call and **running** it are done by **different agents**:
+
+| Role | Agent | What It Does |
+|---|---|---|
+| **Caller** | A player | Its LLM **decides** to call a tool and with which arguments |
+| **Executor** | Board proxy | **Runs** the actual Python function and returns the result |
+
+```mermaid
+sequenceDiagram
+    participant P as Player (caller)
+    participant B as Board Proxy (executor)
+    P->>B: Tool call: get_legal_moves()
+    B->>P: "Possible moves are: e2e4, d2d4, ..."
+    P->>B: Tool call: make_move("e2e4")
+    B->>P: "Moved pawn from e2 to e4."
+```
+
+### What `register_function` Does for You
+
+```python
+player_black.llm_config["tools"]
+```
+
+Inspecting this shows a tool list in **OpenAI's tool-calling format**, with `type`, `name`, `description`, and `parameters` **filled in automatically** from your function and its `Annotated` hints.
+
+> [!TIP]
+> You don't write any JSON schemas by hand. Write a normal Python function with good annotations, register it, and AutoGen generates the schema.
+
+---
+
+## 5. Hiding Tool Use Inside Nested Chats
+
+The players should **talk to each other** about the game, but each player needs to **work with the board** (check the moves, make a move) before replying. Nested chats keep that board work out of the main conversation.
+
+```python
+player_white.register_nested_chats(
+    trigger=player_black,
+    chat_queue=[
+        {
+            "sender": board_proxy,
+            "recipient": player_white,
+            "summary_method": "last_msg",
+        }
+    ],
+)
+
+player_black.register_nested_chats(
+    trigger=player_white,
+    chat_queue=[
+        {
+            "sender": board_proxy,
+            "recipient": player_black,
+            "summary_method": "last_msg",
+        }
+    ],
+)
+```
+
+| Setting | Meaning |
+|---|---|
+| `trigger=player_black` | When White receives a message **from Black**, run the nested chat first |
+| `chat_queue` | Just **one** inner chat: board proxy ↔ that player |
+| `"sender": board_proxy` | The board proxy starts the inner chat |
+| `"summary_method": "last_msg"` | The inner chat's last message becomes the player's reply to the opponent |
+
+There's no `"message"` key, so the inner chat starts with the **opponent's last message** (e.g. "I moved my knight to f6, your turn") forwarded by the board proxy.
+
+### Comparison with Lesson 3
+
+| | Lesson 3 (Blog Post) | Lesson 4 (Chess) |
+|---|---|---|
+| Agent with the nested chat | Critic | Each player |
+| Trigger | Message from the writer | Message from the opponent |
+| Inner chat(s) | 4 reviewers in sequence | 1 chat with the board proxy |
+| Purpose of the inner chat | Get specialist feedback | **Use tools** to make a legal move |
+| What the outer agent sees | Aggregated feedback | A message describing the move |
+
+---
+
+## 6. Playing the Game
+
+```python
+board = chess.Board()
+
+chat_result = player_black.initiate_chat(
+    player_white,
+    message="Let's play chess! Your move.",
+    max_turns=2,
+)
+```
+
+### What Happens on One Turn
+
+```mermaid
+sequenceDiagram
+    participant Bk as Player Black
+    participant W as Player White
+    participant B as Board Proxy
+
+    Bk->>W: "Let's play chess! Your move."
+    Note over W: Message from Black triggers White's nested chat
+    B->>W: (forwards Black's message)
+    W->>B: get_legal_moves()
+    B->>W: "Possible moves are: e2e4, d2d4, ..."
+    W->>B: make_move("e2e4")
+    B->>W: "Moved pawn from e2 to e4."
+    W->>B: "I moved my pawn to e4. Your turn."
+    Note over B: made_move = True → board proxy stops
+    W->>Bk: "I moved my pawn to e4. Your turn."
+    Note over Bk: Message from White triggers Black's nested chat
+```
+
+**Example run (`max_turns=2`):**
+
+1. Black: *"Let's play chess! Your move."*
+2. **White's nested chat** → `get_legal_moves` → `make_move("e2e4")` → *"Moved the pawn from e2 to e4."*
+3. White → Black: announces its move.
+4. **Black's nested chat** → `get_legal_moves` → `make_move("g8f6")` → *"Moved the knight from g8 to f6."*
+5. Black → White: *"I've moved my knight from g8 to f6. It's your turn."*
+6. White repeats the pattern and moves a knight. Then two turns are done.
+
+---
+
+## 7. Making It More Fun: Chit-Chat
+
+So far the players only announce their moves. To make the game livelier, add one instruction to each system message:
+
+```python
+player_white = ConversableAgent(
+    name="Player White",
+    system_message="You are a chess player and you play as white. "
+    "First call get_legal_moves(), to get a list of legal moves. "
+    "Then call make_move(move) to make a move. "
+    "After a move is made, chitchat to make the game fun.",
+    llm_config=llm_config,
+)
+# same change for player_black
+```
+
+> [!NOTE]
+> Re-creating the agents means you must **re-register the tools and nested chats** too. They belong to the old agent objects.
+
+### Hiding the Inner Chat with `silent`
+
+```python
+player_white.register_nested_chats(
+    trigger=player_black,
+    chat_queue=[
+        {
+            "sender": board_proxy,
+            "recipient": player_white,
+            "summary_method": "last_msg",
+            "silent": True,
+        }
+    ],
+)
+```
+
+`"silent": True` hides the inner tool-calling conversation, so you only see the **outer conversation** between the two players.
+
+**Result:** the players banter while playing:
+
+- White: *"…Let's see how you respond to this classic opening."*
+- Black: *"I moved my pawn to c5, opting for the Sicilian Defense… What strategy are you planning next?"*
+- White: *"I just moved my pawn to d4… The center is heating up!"*
+
+---
+
+## 8. The General Pattern
+
+Tool use in AutoGen always needs **two roles**:
+
+1. An agent that can **propose** tool calls (has an LLM + the tool schema).
+2. An agent that can **execute** tool calls (has the actual function).
+
+You can arrange them in two ways:
+
+| Approach | How | Effect |
+|---|---|---|
+| **Hidden** (this lesson) | Put the proposer ↔ executor exchange inside a **nested chat** | From outside, it looks like **one agent** that can use tools |
+| **Explicit** | Let the proposer and executor talk openly | The separation between proposing and executing is visible |
+
+Next lesson covers other ways to use tools: having agents **write and execute free-form code**, and use user-defined functions in code.
+
+---
+
+## Key Takeaways
+
+- **Tools are plain Python functions**. `Annotated` type hints describe inputs and outputs to the LLM.
+- **`register_function(func, caller=..., executor=...)`** makes a tool available and generates the OpenAI-style schema automatically.
+- **Caller vs. executor:** the caller's LLM *proposes* the tool call, and the executor *runs* it.
+- Describing tools in the system message tells the agent *when/how* to use them, but **registration** is what makes them work.
+- The **board proxy** has no LLM. It executes tools, nudges with a default reply, and stops via `is_termination_msg` once a move is made.
+- A **global flag** (`made_move`) connects tool execution to the termination check.
+- **Nested chats hide tool use**, so each player looks like a single agent that "just makes a move".
+- **`"silent": True`** hides the inner conversation from the output.
+- Changing an agent means **re-registering** its tools and nested chats.
