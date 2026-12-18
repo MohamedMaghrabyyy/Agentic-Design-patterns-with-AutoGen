@@ -1268,3 +1268,167 @@ Next lesson covers other ways to use tools: having agents **write and execute fr
 - **Nested chats hide tool use**, so each player looks like a single agent that "just makes a move".
 - **`"silent": True`** hides the inner conversation from the output.
 - Changing an agent means **re-registering** its tools and nested chats.
+
+# Lessons 5–6: Coding and Planning (New Concepts Only)
+
+## Lesson 5: Coding and Financial Analysis
+
+### Why Code Instead of Tools?
+
+Tool calling (Lesson 4) needs a model that supports function calling, and it limits the agent to predefined functions. **Code execution** lets the agent write **free-form code** for anything, and it works with **any LLM**.
+
+### Code Executor
+
+```python
+from autogen.coding import LocalCommandLineCodeExecutor
+
+executor = LocalCommandLineCodeExecutor(
+    timeout=60,
+    work_dir="coding",
+)
+```
+
+- Runs code locally. Alternatives include **Docker** and **Jupyter** executors.
+- Generated code and output files go into `work_dir`.
+
+### The Two-Agent Coding Setup
+
+```python
+code_executor_agent = ConversableAgent(
+    name="code_executor_agent",
+    llm_config=False,
+    code_execution_config={"executor": executor},
+    human_input_mode="ALWAYS",
+    default_auto_reply="Please continue. If everything is done, reply 'TERMINATE'.",
+)
+
+code_writer_agent = AssistantAgent(
+    name="code_writer_agent",
+    llm_config=llm_config,
+    code_execution_config=False,
+    human_input_mode="NEVER",
+)
+```
+
+| Agent | Role |
+|---|---|
+| **Code writer** (`AssistantAgent`) | Proposes code. Its **default system message** is already a detailed coding prompt: plan first, write complete code in code blocks, fix errors from the output, reply `TERMINATE` when done. |
+| **Code executor** | No LLM. Runs the code and asks a **human to approve** first (`ALWAYS`): press Enter to run, or type feedback to change the code. |
+
+**Flow:** the writer proposes a plan and code (e.g. `yfinance` + `matplotlib` for an NVDA/TSLA YTD plot), the executor runs it, the writer checks the result, and the loop ends with `TERMINATE`.
+
+### User-Defined Functions in Code
+
+You can give the agent your own functions to **import and use in its code**:
+
+```python
+executor = LocalCommandLineCodeExecutor(
+    timeout=60,
+    work_dir="coding",
+    functions=[get_stock_prices, plot_stock_prices],
+)
+
+code_writer_agent_system_message += executor.format_functions_for_prompt()
+```
+
+- `functions=[...]`: AutoGen puts them in an auto-generated `functions` module, so the agent can write `from functions import get_stock_prices`.
+- `format_functions_for_prompt()`: adds the functions' **signatures and docstrings** to the writer's system message, so write good docstrings.
+- **Result:** shorter, cleaner code that reuses your trusted logic.
+
+### Small Details
+
+- A `# filename: xyz.py` line in a code block **saves the code to that file**. Without it, the code is deleted after it runs.
+
+### Tool Calling vs. Code Execution
+
+| | Tool Calling | Code Execution |
+|---|---|---|
+| Model requirement | Needs function-calling support | Any LLM |
+| Flexibility | Only the predefined functions | Any code the agent can write |
+| Predictability | More **deterministic** and safer | Less predictable |
+| Use user functions? | Yes (registered tools) | Yes (via `functions=[...]`) |
+
+---
+
+## Planning and Group Chat
+
+### Group Chat
+
+Sequential chat makes **you** design every step and pick the agent for it. In a **group chat**, you just define agents with roles, put them together, and a **manager LLM** decides who speaks next.
+
+```python
+groupchat = autogen.GroupChat(
+    agents=[user_proxy, engineer, writer, executor, planner],
+    messages=[],
+    max_round=10,
+)
+
+manager = autogen.GroupChatManager(
+    groupchat=groupchat,
+    llm_config=llm_config,
+)
+
+user_proxy.initiate_chat(manager, message=task)
+```
+
+**How it works:**
+
+1. Every message is **broadcast** to all agents, so they all share the full history.
+2. The **manager** picks the next speaker using the conversation so far and each agent's **description**.
+3. This repeats until `max_round` is reached.
+
+### The Agents
+
+| Agent | Role |
+|---|---|
+| **Admin** (user proxy) | Sends the task and gives feedback. `ALWAYS` asks a human; if the human skips, it replies with its LLM. |
+| **Planner** | Breaks the task into steps, checks progress after each step, and works around failures. |
+| **Engineer** (`AssistantAgent`) | Writes code based on the plan. |
+| **Executor** | Runs the code. `last_n_messages=3` makes it look back through recent messages for code to run. |
+| **Writer** | Writes the blog post in markdown and refines it based on feedback. |
+
+### `description` vs. `system_message`
+
+| | `system_message` | `description` |
+|---|---|---|
+| **Audience** | The agent itself | **Other agents** (mainly the manager) |
+| **Purpose** | Detailed instructions | Short summary of the role, used to decide **when to pick this agent** |
+
+### Planning Pattern
+
+The **planner agent** provides task decomposition. It suggests an initial plan, then reviews progress after each step and directs what comes next.
+
+**Problem:** the LLM manager doesn't always follow the plan. In the demo, the writer jumped in and **skipped a step**.
+
+### Controlling Speaker Order
+
+```python
+groupchat = autogen.GroupChat(
+    agents=[user_proxy, engineer, writer, executor, planner],
+    messages=[],
+    max_round=10,
+    allowed_or_disallowed_speaker_transitions={
+        user_proxy: [engineer, writer, executor, planner],
+        engineer: [user_proxy, executor],
+        writer: [user_proxy, planner],
+        executor: [user_proxy, engineer, planner],
+        planner: [user_proxy, engineer, writer],
+    },
+    speaker_transitions_type="allowed",
+)
+```
+
+- For each agent, you list **who may speak after it**. Use `"allowed"` for a whitelist or `"disallowed"` for a blacklist.
+- Here, the writer can't speak right after the executor, so the **planner gets to review progress** before writing starts.
+- This works like a **finite state machine**: the order is constrained but still flexible, which sits between sequential chat and a fully free group chat.
+
+**Other ways to control speaker order:** add natural-language transition hints to the descriptions, or define the exact order in code (covered in the AutoGen docs).
+
+### Sequential Chat vs. Group Chat
+
+| | Sequential Chat | Group Chat |
+|---|---|---|
+| Who designs the steps | Developer | Agents (planner + manager) |
+| Speaker order | Fixed | Chosen by the LLM manager (optionally constrained) |
+| Flexibility | Low | High: agents can go back and forth and chime in |
+| Predictability | High | Lower |
